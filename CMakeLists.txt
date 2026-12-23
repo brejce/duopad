@@ -34,6 +34,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
+pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 
 # wayland-scanner 跑在宿主上，用宿主装的那个（sysroot 里的是 aarch64，不能执行）
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
@@ -74,6 +75,7 @@ endforeach()
 add_executable(duopad
     src/main.cpp
     src/wayland.cpp
+    src/kms.cpp
     src/render.cpp
     src/layout.cpp
     src/keys.cpp
@@ -86,7 +88,7 @@ add_executable(duopad
     ${PROTO_SOURCES})
 
 target_include_directories(duopad PRIVATE "${PROTO_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(duopad PRIVATE PkgConfig::WAYLAND m)
+target_link_libraries(duopad PRIVATE PkgConfig::WAYLAND PkgConfig::DRM m)
 
 # 生成出来的协议代码不跟着我们的告警等级走
 # -Wno-comment：src/font_maple.h 是生成的，字形注释里有行尾反斜杠

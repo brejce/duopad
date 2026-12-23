@@ -105,6 +105,7 @@ Restart=always（drop-in 20-restart.conf）
 | --- | --- |
 | 单指滑动 | 移动鼠标（惯性会停，一碰即停） |
 | 单指单击 | 左键 |
+| 单指按住不动 400ms（`HOLD_MS`） | 左键按住（之后滑动=拖拽，抬手松开） |
 | 双击（320ms 内第二下）后按住拖 | 左键拖拽 |
 | 双指上下/左右滑 | 滚轮（10px 起锁方向，40px = 一格，带惯性） |
 | 双指点按 | 右键 |
@@ -130,7 +131,7 @@ Restart=always（drop-in 20-restart.conf）
 
 ### 构建（宿主交叉编译）
 
-依赖：clang + lld、aarch64 sysroot（默认 `../sysroot`，可用 `-DDUOPAD_SYSROOT=<path>` 覆盖）、wayland-client、libm。
+依赖：clang + lld、aarch64 sysroot（默认 `../sysroot`，可用 `-DDUOPAD_SYSROOT=<path>` 覆盖）、wayland-client、libdrm（`--drm` 后端）、libm。
 
 ```sh
 cd duopad
@@ -268,8 +269,16 @@ duopad 进程
 - 双 shm 缓冲没有 release 事件处理（够用，但理论上可能丢帧）。
 - **未验证**：振动强度手感（当前 50%，真机主观）、长时间使用的发热、USB-C/无线充电等（见 rpduo-linux 文档）。
 - 中文标点依赖上屏 fcitx5 的行为（英文模式就是 ASCII 标点）。
+- 触摸板长按阈值固定 400ms（`src/touchpad.cpp` 的 `HOLD_MS`），未做成设置项。
 
 ## 13. 变更记录
+
+**2026-12-23**
+- 新增 `--drm`（KMS/DRM 直出）后端：无 compositor 时（ly 登录界面）由 duopad 独占 DSI-2 画键盘，
+  登录时退出并归还 DRM master；源码 `src/display.h`、`src/kms.cpp/.h`，接线脚本 `scripts/ly/`。
+- 触摸板新增「单指按住 400ms = 左键按住（可拖动）」，供 niri/DMS 的按住确认交互；双击拖动保留。
+- 新增 `duopad-session-up.sh`：登录后 reset-failed 并拉起 dms/duopad（ly 阶段 user manager 被复用时）。
+- 记录 DSI-1 旋转注意：niri 叠加内核 `panel orientation` 与配置 `transform`，配置保持 `transform "normal"`。
 
 **2026-11-27**
 - 底行重排：`&123` 移到空格右边，原槽位给 `Alt`、原 `Alt` 给新 `Mod`（Super）；

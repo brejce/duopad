@@ -15,6 +15,7 @@ constexpr float INERTIA_DECAY = 0.93f;    // 惯性衰减系数（每帧）
 constexpr float INERTIA_MIN = 0.04f;      // 起惯性所需的最小速度 px/ms
 constexpr int64_t FRAME_MS = 16;
 constexpr float SWIPE_MIN_PX = 90.0f;     // 三指滑动触发的最小位移
+constexpr int64_t HOLD_MS = 400;           // 1 指按住不动多久后算长按（左键按住）
 
 int64_t now_ms() {
     timespec ts;
@@ -70,6 +71,8 @@ void Touchpad::down(int id, float x, float y) {
         stop_inertia();  // 一碰就停惯性，和笔记本一致
         in_wheel_ = layout_->in_wheel(x, y);
         if (!in_wheel_) second_tap_ = (now_ms() - last_tap_up_ms_) < tap_ms_;
+        hold_armed_ = !in_wheel_;
+        hold_deadline_ms_ = now_ms() + HOLD_MS;
         pts_.push_back(Point{id, x, y});
         return;
     }
@@ -80,6 +83,7 @@ void Touchpad::down(int id, float x, float y) {
 void Touchpad::pointer_down() {
     if (pts_.size() == 2) {
         had_multi_ = true;
+        hold_armed_ = false;  // 第二指落下：不再算单指长按
         suppress_pointer_ = true;  // 别让多指手势污染双击拖动判定
         last_tap_up_ms_ = 0;
         two_down_ = true;
@@ -92,6 +96,7 @@ void Touchpad::pointer_down() {
         stop_inertia();
     } else if (pts_.size() >= 3) {
         had_multi_ = true;
+        hold_armed_ = false;
         suppress_pointer_ = true;
         last_tap_up_ms_ = 0;
         three_down_ = true;
@@ -154,6 +159,7 @@ void Touchpad::move(int id, float x, float y) {
 
     if (!moved_ && (std::fabs(x - down_x_) > TAP_MOVE_PX || std::fabs(y - down_y_) > TAP_MOVE_PX)) {
         moved_ = true;
+        hold_armed_ = false;  // 动了就是在移指针，不算长按
         if (second_tap_ && !dragging_) {  // 双击的第二下开始移动 → 进入拖动
             second_tap_ = false;
             dragging_ = true;
@@ -257,6 +263,7 @@ void Touchpad::finish_gesture() {
 
 void Touchpad::reset() {
     moved_ = false;
+    hold_armed_ = false;
     in_wheel_ = false;
     two_down_ = false;
     scrolling_ = false;
@@ -350,13 +357,36 @@ void Touchpad::stop_inertia() {
 }
 
 int Touchpad::next_timeout_ms() const {
-    if (inertia_vel_ == 0) return -1;  // -1 = 一直等事件
-    const int64_t delay = inertia_next_ms_ - now_ms();
-    return static_cast<int>(delay < 0 ? 0 : delay);
+    // -1 = 一直等事件；返回最早的期限（长按按下 / 滚动惯性）
+    int best = -1;
+    if (hold_armed_ && pts_.size() == 1 && !moved_ && !dragging_ && !two_down_ &&
+        !scrolling_ && !three_down_ && !suppress_pointer_ && !in_wheel_) {
+        int64_t delay = hold_deadline_ms_ - now_ms();
+        if (delay < 0) delay = 0;
+        best = static_cast<int>(delay);
+    }
+    if (inertia_vel_ != 0) {
+        int64_t delay = inertia_next_ms_ - now_ms();
+        if (delay < 0) delay = 0;
+        const int d = static_cast<int>(delay);
+        if (best < 0 || d < best) best = d;
+    }
+    return best;
 }
 
 void Touchpad::tick() {
-    if (inertia_vel_ == 0 || now_ms() < inertia_next_ms_) return;
+    const int64_t now = now_ms();
+    // 长按：单指按住不动到点 → 左键保持按下（之后移动就是拖动，抬手才 release）
+    if (hold_armed_ && now >= hold_deadline_ms_ && pts_.size() == 1 && !moved_ &&
+        !dragging_ && !two_down_ && !scrolling_ && !three_down_ && !suppress_pointer_ &&
+        !in_wheel_) {
+        hold_armed_ = false;
+        dragging_ = true;
+        second_tap_ = false;
+        mouse_->press(BTN_LEFT);
+        if (on_click) on_click();
+    }
+    if (inertia_vel_ == 0 || now < inertia_next_ms_) return;
     if (std::fabs(inertia_vel_) < 0.0008f) {
         stop_inertia();
         return;

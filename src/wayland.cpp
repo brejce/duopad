@@ -340,6 +340,19 @@ wl_output* Wayland::find_output(const std::string& name) const {
     return nullptr;
 }
 
+bool Wayland::open_output(const std::string& name, int width, int height, bool toplevel) {
+    wl_output* output = find_output(name);
+    if (output == nullptr) return false;
+    return create_surface(output, width, height, toplevel);
+}
+
+std::vector<std::string> Wayland::output_names() const {
+    std::vector<std::string> names;
+    names.reserve(outputs_.size());
+    for (const auto& info : outputs_) names.push_back(info->name);
+    return names;
+}
+
 void Wayland::teardown() {
     for (ShmBuffer& b : buffers_) destroy_shm_buffer(b);
     buffers_.clear();

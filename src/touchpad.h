@@ -1,5 +1,5 @@
 // 触摸板手势：语义照 splitkey TouchpadView ——
-//   1 指滑动=移动指针，1 指点按=左键，双击不松=拖动
+//   1 指滑动=移动指针，1 指点按=左键，长按(不动)=左键按住（可拖动），双击拖动
 //   2 指滑动=滚动（方向锁定 + 惯性），2 指点按=右键
 //   3 指滑动左/右=Alt+Tab / Alt+Shift+Tab，3 指点按=中键
 //   右侧滚轮条=垂直滚动（辅助）
@@ -91,6 +91,10 @@ private:
     int64_t last_tap_up_ms_ = 0;
     bool second_tap_ = false;
     bool dragging_ = false;
+
+    // 长按：1 指按住不动 HOLD_MS 后左键保持按下（拖动到停手都算），抬手松开
+    bool hold_armed_ = false;
+    int64_t hold_deadline_ms_ = 0;
 
     // 双指滚动
     bool two_down_ = false;

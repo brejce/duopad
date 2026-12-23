@@ -1,13 +1,17 @@
 // duopad：下屏分裂键盘 + 触摸板。画在 DSI-2 上，按键经 uinput 打到上屏焦点窗口，
 // 下屏触摸自己读 evdev 并 EVIOCGRAB 独占（不依赖 compositor 的触摸路由）。
 #include <poll.h>
+#include <signal.h>
 #include <unistd.h>
+
+#include <csignal>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,6 +24,7 @@
 #include "layout.h"
 #include "render.h"
 #include "settings.h"
+#include "kms.h"
 #include "touchpad.h"
 #include "wayland.h"
 
@@ -37,6 +42,9 @@ constexpr const char* TOUCH_NAME = "bottom_touchscreen";
 // 权限由 /etc/udev/rules.d/99-duopad-backlight.rules 放开给 input 组。
 constexpr const char* BL_PATH = "/sys/class/backlight/ae96000.dsi.0/brightness";
 constexpr const char* BL_MAX_PATH = "/sys/class/backlight/ae96000.dsi.0/max_brightness";
+
+volatile std::sig_atomic_t stop_requested = 0;
+void on_stop_signal(int) { stop_requested = 1; }
 
 int64_t now_ms() {
     timespec ts;
@@ -117,6 +125,7 @@ int read_backlight_max() {
 
 class App {
 public:
+    explicit App(std::unique_ptr<Display> display) : disp_(std::move(display)) {}
     bool init(const std::string& output_name, int width, int height, bool toplevel);
     bool init_common(int width, int height);
     void run();
@@ -139,7 +148,7 @@ private:
     std::vector<const Key*> pressed_keys() const;
     Press* find_press(int id);
 
-    Wayland wl_;
+    std::unique_ptr<Display> disp_;
     Layout layout_;
     input::UinputDevice uinput_;  // 一台设备同时当键盘和鼠标
     Keyboard kbd_{uinput_};
@@ -159,22 +168,17 @@ private:
 };
 
 bool App::init(const std::string& output_name, int width, int height, bool toplevel) {
-    if (!wl_.connect()) return false;
-
-    wl_output* output = wl_.find_output(output_name);
-    if (output == nullptr) {
+    if (!disp_->connect()) return false;
+    if (!disp_->open_output(output_name, width, height, toplevel)) {
         std::fprintf(stderr, "duopad: 找不到输出 %s，可用输出：\n", output_name.c_str());
-        for (const auto& info : wl_.outputs()) {
-            std::fprintf(stderr, "  %s\n", info->name.empty() ? "(unnamed)" : info->name.c_str());
+        for (const auto& name : disp_->output_names()) {
+            std::fprintf(stderr, "  %s\n", name.empty() ? "(unnamed)" : name.c_str());
         }
         return false;
     }
-
-    if (!wl_.create_surface(output, width, height, toplevel)) {
-        std::fprintf(stderr, "duopad: 创建 surface 失败\n");
-        return false;
-    }
-    return init_common(width, height);
+    if (!init_common(width, height)) return false;
+    disp_->start();  // KMS：回调装好后同步触发 on_configure/首帧；Wayland 为空操作
+    return true;
 }
 
 // 公共部分：uinput、振动、触摸 evdev、触摸板。
@@ -224,13 +228,13 @@ bool App::init_common(int width, int height) {
         std::fprintf(stderr,
                      "duopad: 退回 compositor 的 wl_touch 路径（多指可能被路由到上屏，"
                      "见 README「为什么自己读 evdev」）\n");
-        wl_.on_touch_down = [this](int id, float x, float y) { down(id, x, y); };
-        wl_.on_touch_motion = [this](int id, float x, float y) { motion(id, x, y); };
-        wl_.on_touch_up = [this](int id) { up(id); };
-        wl_.on_touch_cancel = [this] { cancel(); };
+        disp_->on_touch_down = [this](int id, float x, float y) { down(id, x, y); };
+        disp_->on_touch_motion = [this](int id, float x, float y) { motion(id, x, y); };
+        disp_->on_touch_up = [this](int id) { up(id); };
+        disp_->on_touch_cancel = [this] { cancel(); };
     }
 
-    wl_.on_configure = [this](int w, int h) {
+    disp_->on_configure = [this](int w, int h) {
         cancel();  // 布局重算会让 Key 指针和触摸坐标一起失效
         layout_.recompute(w, h);
         touch_.set_surface_size(w, h);
@@ -240,18 +244,27 @@ bool App::init_common(int width, int height) {
 }
 
 void App::run() {
-    while (wl_.running) {
+    while (disp_->running) {
+        if (stop_requested != 0) {
+            disp_->running = false;
+            break;
+        }
         pollfd fds[2];
         nfds_t count = 0;
-        if (!wl_.begin_poll()) break;
-        fds[count++] = pollfd{wl_.fd(), POLLIN, 0};
+        if (!disp_->begin_poll()) break;
+        fds[count++] = pollfd{disp_->fd(), POLLIN, 0};
         const bool has_touch = touch_.ok();
         if (has_touch) fds[count++] = pollfd{touch_.fd(), POLLIN, 0};
 
         const int ready = ::poll(fds, count, next_timeout_ms());
+        if (stop_requested != 0) {  // SIGTERM/SIGINT：poll 被打断，收尾退出（KMS 要还 master）
+            disp_->end_poll(false);
+            disp_->running = false;
+            break;
+        }
         const bool wl_readable = ready > 0 && (fds[0].revents & POLLIN) != 0;
-        if (!wl_.end_poll(wl_readable)) break;
-        if (ready > 0 && (fds[0].revents & (POLLERR | POLLHUP))) wl_.running = false;
+        if (!disp_->end_poll(wl_readable)) break;
+        if (ready > 0 && (fds[0].revents & (POLLERR | POLLHUP))) disp_->running = false;
 
         // evdev 可读就一次读到 EAGAIN，期间不阻塞 wayland
         if (ready > 0 && has_touch && (fds[1].revents & POLLIN)) touch_.drain();
@@ -503,7 +516,7 @@ void App::fire(const Key* key) {
             toggle_pad_expanded();
             break;
         case ActionKind::Exit:
-            wl_.running = false;
+            disp_->running = false;
             break;
         case ActionKind::None:
             break;
@@ -522,19 +535,20 @@ void App::draw() {
     // 两块 shm buffer 都画：present() 只 attach 当前那块，合成器却可能按自己的节奏
     // 交替显示两块。只画一块的话，切换布局（键盘 ↔ 全屏触摸板）后另一块永远是旧画面，
     // 下屏就会在两张图之间闪。
-    for (size_t i = 0; i < wl_.buffer_count(); ++i) {
-        Canvas* canvas = wl_.canvas_at(i);
+    for (size_t i = 0; i < disp_->buffer_count(); ++i) {
+        Canvas* canvas = disp_->canvas_at(i);
         if (canvas == nullptr) continue;
         if (settings_open_) render_settings(*canvas, params_);
         else render_ui(*canvas, layout_, kbd_.mods(), pressed_keys());
     }
-    wl_.present();
+    disp_->present();
 }
 
 void usage() {
     std::fprintf(stderr,
-                 "用法: duopad [--output NAME] [--toplevel] [--list-outputs] [--probe-touch] [--probe-haptics]\n"
+                 "用法: duopad [--output NAME] [--toplevel] [--drm] [--list-outputs] [--probe-touch] [--probe-haptics]\n"
                  "  --output NAME   画在哪个输出上，默认 DSI-2\n"
+                 "  --drm           不连 compositor：直接 KMS 拿输出（ly 登录界面阶段用）\n"
                  "  --toplevel      用 xdg-shell 全屏窗口代替 layer surface（gamescope 不合成 layer surface）\n"
                  "  --list-outputs  只列出输出名后退出\n"
                  "  --probe-touch   只查下屏触摸设备（evdev 节点 + abs 范围）后退出，"
@@ -607,6 +621,7 @@ int main(int argc, char** argv) {
     bool probe = false;
     bool probe_haptic = false;
     bool toplevel = false;
+    bool drm = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -618,6 +633,8 @@ int main(int argc, char** argv) {
             probe_haptic = true;
         } else if (arg == "--toplevel") {
             toplevel = true;
+        } else if (arg == "--drm") {
+            drm = true;
         } else if (arg == "--output" && i + 1 < argc) {
             output_name = argv[++i];
         } else if (arg.rfind("--output=", 0) == 0) {
@@ -635,16 +652,31 @@ int main(int argc, char** argv) {
     if (probe) return probe_touch();  // 不需要 compositor
     if (probe_haptic) return probe_haptics();
 
+    // 信号：SIGTERM/SIGINT/SIGHUP 只置标志，让事件循环退出来把 KMS 的 DRM master 还掉
+    struct sigaction sa {};
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // 不设 SA_RESTART：poll 要被信号打断
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
+
+    std::unique_ptr<Display> display;
+    if (drm) {
+        display = std::make_unique<Kms>();
+    } else {
+        display = std::make_unique<Wayland>();
+    }
+
     if (list_outputs) {
-        Wayland wl;
-        if (!wl.connect()) return 1;
-        for (const auto& info : wl.outputs()) {
-            std::printf("%s\n", info->name.empty() ? "(unnamed)" : info->name.c_str());
+        if (!display->connect()) return 1;
+        for (const auto& name : display->output_names()) {
+            std::printf("%s\n", name.empty() ? "(unnamed)" : name.c_str());
         }
         return 0;
     }
 
-    App app;
+    App app(std::move(display));
     if (!app.init(output_name, WIDTH, HEIGHT, toplevel)) return 1;
     app.run();
     app.finish();  // 还原背光，别让下屏卡在暗屏值

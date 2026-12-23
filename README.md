@@ -20,7 +20,7 @@ cmake -B build && cmake --build build
 file build/duopad     # ELF 64-bit LSB pie executable, ARM aarch64
 ```
 
-依赖只有 wayland-client 和 libm（没有 freetype/xkbcommon 之类）。
+依赖 wayland-client、libdrm（`--drm` 后端用）和 libm（没有 freetype/xkbcommon 之类）。
 wayland 协议代码由 `wayland-scanner`（宿主装的那个）生成 `wlr-layer-shell` 和 `xdg-shell`；
 `protocols/virtual-keyboard-unstable-v1.xml` 只留档，不再生成也不再链接。
 
@@ -55,6 +55,9 @@ DUOPAD_HAPTIC_MS=80 ./duopad                # 振动时长（默认 45，0 = 关
 WAYLAND_DISPLAY=wayland-1 ./duopad          # 默认画在 DSI-2
 WAYLAND_DISPLAY=wayland-1 ./duopad --list-outputs   # 输出名排错
 WAYLAND_DISPLAY=wayland-1 ./duopad --output DSI-1   # 画到别的输出
+
+# 没有 compositor 时（ly 登录界面）直接 KMS/DRM 画到 DSI-2：
+./duopad --drm
 ```
 
 `--probe-touch` 输出（一行一台设备）：
@@ -71,12 +74,42 @@ path=/dev/input/event4 name="bottom_touchscreen" ABS_MT_POSITION_X=0..1279 ABS_M
 运行时不读任何字体文件。
 退出：点左上角 `✕` 键。找不到 DSI-2 会打印可用输出名并返回 1。
 
+## ly 登录界面下的下屏键盘（`--drm`）
+
+没有 compositor 时（ly 登录界面）duopad 可以 `--drm` 直接走 KMS/DRM：自己 open `/dev/dri/card0`
++ `drmSetMaster`，找 `DSI-2` 的空闲 CRTC，两块 dumb buffer + PageFlip 画 1280x960；触摸/uinput
+照旧（uinput 键盘直接进当前 VT，能输 ly 密码）。登录成功后退出、`drmDropMaster`，把 DSI-2 交回
+niri，duopad 按原来的 layer-shell 方式显示。
+
+接线（ly 1.4.1，脚本见 `scripts/ly/`）：
+
+- `/usr/local/bin/duopad-drm-start.sh`（root）：`start_cmd`（`/etc/ly/startup.sh` 末尾）和
+  `logout_cmd` 调用，后台以运行用户起 `duopad --drm`（先停 user 服务的 wayland duopad、等它退出）；
+- `/usr/local/bin/duopad-release.sh`：`login_cmd`（以登录用户执行，必须以 `exec "$@"` 结尾），
+  先收掉 `duopad --drm` 并等它退出（释放 DRM master），再 `exec "$@"`；
+- `/usr/local/bin/duopad-session-up.sh`：`login_cmd` 后台调用，等 `wayland-1` 出现后
+  `reset-failed` 并拉起 `duo-session/target/dms/duopad`（注销→登录很快、user manager 被复用、
+  `duo-boot` 不重跑时也能回到 niri 的 wayland 模式）。
+
+`/etc/ly/config.ini`：
+
+```ini
+login_cmd = /usr/local/bin/duopad-release.sh
+logout_cmd = /usr/local/bin/duopad-drm-start.sh
+```
+
+注意：一张 DRM 卡只有一个 master，登录前必须收掉 `--drm` 进程。`DSI-1` 的朝向是 niri 的
+内核 `panel orientation` 属性 + 配置 `transform` 相加的结果，`config-duo.kdl` 里写
+`transform "normal"` 即可，别再写 `"90"`（会叠加成 180° 上下颠倒）。
+
 ## 代码
 
 | 文件 | 职责 |
 |---|---|
 | `src/main.cpp` | 参数、事件循环、触摸路由（zoom 按钮 → 键盘 → 触摸板）、长按连发、换层 |
 | `src/wayland.cpp/.h` | 连接、全局绑定、layer surface、shm 双缓冲、wl_touch 转发、`--list-outputs` |
+| `src/display.h` | 输出后端公共接口（Wayland / KMS） |
+| `src/kms.cpp/.h` | KMS/DRM 后端：`--drm` 直出 DSI-2（ly 登录界面阶段） |
 | `src/layout.cpp/.h` | 键位数据（照 `KeyboardLayout.java`）+ 几何（照 `KeyboardView.layout()`）+ 触摸板区（照 `TouchpadView`） |
 | `src/render.cpp/.h` | 圆角键帽、触摸板/滚轮条/缩放按钮，配色取 splitkey `Theme.DARK` |
 | `src/touchpad.cpp/.h` | 手势状态机（照 `TouchpadView.java`）→ 鼠标动作 |
@@ -114,6 +147,7 @@ path=/dev/input/event4 name="bottom_touchscreen" ABS_MT_POSITION_X=0..1279 ABS_M
 |---|---|
 | 1 指滑动 | 指针相对移动（位移 <1px 攒着，不丢） |
 | 1 指点按 | 左键单击 |
+| 1 指按住不动 400ms | 左键按住（之后移动=拖拽，抬手松开） |
 | 1 指双击不松 | 拖动（左键按住） |
 | 2 指滑动 | 滚动（40px = 1 格，方向锁定 + 惯性衰减 0.93/帧） |
 | 2 指点按 | 右键 |
@@ -180,7 +214,7 @@ src/input/touch_evdev.cpp -o /tmp/mt && /tmp/mt`（用 pipe 喂合成事件，�
 | 中英切换（Ctrl/Alt + 空格） | 本地切 Rime | 直接发 Ctrl+Space | 同上，交给 fcitx5 的热键 |
 | `Ctrl+Space` 之类组合键 | 走 META 注入 | 真修饰键先按下再抬起 | uinput 语义，效果一致 |
 | 三指上下滑 | 任务视图 / 回桌面 | 不响应 | Linux 没有对应动作 |
-| 长按拖动 | 有（备用入口） | 没做，只有双击拖动 | 笔记本式手势里长按拖动是可选入口 |
+| 长按 | 无（触屏只有点按/滑动） | 单指按住 400ms = 左键按住（可拖动）；双击拖动保留 | 方便 niri/DMS 的「按住确认」交互 |
 | 修饰键锁定 | 320ms 内连点第二次才 locked | 点第二下就 locked（固定 0→1→2→0） | 沿用上一版 duopad 的粘滞语义，只是少了双击时间窗 |
 | 震动反馈 | 有（Vibrator，25/45/80ms 三档） | 有（`aw86927-haptics` 的 `FF_RUMBLE`，按下就震，50% 强度、默认 45ms） | uinput 没有振动，直接写 evdev FF；没做设置页，只有 `DUOPAD_HAPTIC_MS` |
 | 键帽阴影 / 抗锯齿圆角 | 有 | 无 | 软件光栅只有圆角矩形和 alpha 文字 |

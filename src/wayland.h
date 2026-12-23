@@ -9,6 +9,7 @@
 
 #include <wayland-client.h>
 
+#include "display.h"
 #include "render.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -28,39 +29,33 @@ struct ShmBuffer {
     size_t size = 0;
 };
 
-class Wayland {
+class Wayland : public Display {
 public:
     ~Wayland();
 
-    bool connect();
+    bool connect() override;
+    bool open_output(const std::string& name, int width, int height, bool toplevel) override;
+    std::vector<std::string> output_names() const override;
     bool create_surface(wl_output* output, int width, int height, bool toplevel);
     // 取下一块可画的缓冲；尺寸不对会重建。缓冲还没就绪时返回 nullptr。
     Canvas* begin_frame();
     // 两块 shm buffer 的内容必须同步：合成器会逐帧交替 attach 它们，
     // 只画当前一块的话另一块会残留旧界面，屏幕上表现为旧/新 UI 交替闪。
-    size_t buffer_count() const { return buffers_.size(); }
-    Canvas* canvas_at(size_t i) { return i < buffers_.size() ? &buffers_[i].canvas : nullptr; }
-    void present();
+    size_t buffer_count() const override { return buffers_.size(); }
+    Canvas* canvas_at(size_t i) override { return i < buffers_.size() ? &buffers_[i].canvas : nullptr; }
+    void present() override;
     // 事件循环要和 evdev 一起 poll，所以把 wl 的读写周期拆成三步：
     //   begin_poll() → poll(自己的 fd) → end_poll(这个 fd 可读吗)
     // 返回 false = 连接坏了。没可读事件时必须走 end_poll(false)，否则下次 prepare 会卡住。
-    int fd() const;
-    bool begin_poll();
-    bool end_poll(bool readable);
+    int fd() const override;
+    bool begin_poll() override;
+    bool end_poll(bool readable) override;
 
     const std::vector<std::unique_ptr<OutputInfo>>& outputs() const { return outputs_; }
-    wl_output* find_output(const std::string& name) const;
     wl_seat* seat() const { return seat_; }
 
-    bool running = true;
-
-    std::function<void(int width, int height)> on_configure;
-    std::function<void(int id, float x, float y)> on_touch_down;
-    std::function<void(int id, float x, float y)> on_touch_motion;
-    std::function<void(int id)> on_touch_up;
-    std::function<void()> on_touch_cancel;
-
 private:
+    wl_output* find_output(const std::string& name) const;
     void teardown();
     void ensure_buffers(int width, int height);
     bool check_globals() const;
