@@ -1,0 +1,21 @@
+{
+  "name": "armada-duopad",
+  "version": "1.0.0",
+  "description": "Armada Duopad: 在 Game Mode QAM 里开关掌机副屏触摸板/键盘程序 duopad",
+  "type": "module",
+  "scripts": {
+    "build": "rollup -c",
+    "watch": "rollup -c -w",
+    "test": "python3 tests/test_backend.py"
+  },
+  "dependencies": {
+    "@decky/api": "1.1.3",
+    "@decky/ui": "4.11.6"
+  },
+  "devDependencies": {
+    "@decky/rollup": "^1.0.2",
+    "@types/react": "^18.3.12",
+    "rollup": "^4.24.0",
+    "typescript": "^5.6.3"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "Armada Duopad",
+  "author": "Armada",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "input",
+      "utility"
+    ],
+    "description": "在 QAM 里开关副屏触摸板/键盘程序 duopad，并直接调亮度、指针、滚轮、振动和息屏参数。"
+  }
+}
